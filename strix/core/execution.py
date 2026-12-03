@@ -23,6 +23,7 @@ from openai import (
 )
 
 from strix.config import codex
+from strix.config.models import provider_quota_pause
 from strix.core.hooks import (
     SUBAGENT_TURN_LIMITS_KEY,
     TURN_LIMIT_KEY,
@@ -310,6 +311,8 @@ async def _run_agent_loop(
         await coordinator.send(agent_id, _reserve_notice(coordinator.root_finish_tool))
 
     if not (start_parked and interactive):
+        # A restored agent may hold messages queued while it was parked.
+        await coordinator.consume_pending(agent_id)
         with contextlib.suppress(BudgetPausedError):
             result = await _run_until_lifecycle(
                 agent,
@@ -891,6 +894,17 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                     )
                     input_data = []
                     continue
+            if (failure := provider_quota_pause(exc)) is not None:
+                # The provider account is out of quota or credits: the scan
+                # waits and this same call goes out again later.
+                epoch = await coordinator.pause_for_provider(
+                    agent_id, failure, request_log.failure_text(exc)
+                )
+                raise BudgetPausedError(
+                    "scan paused; the LLM provider account is out of quota or credits",
+                    resume_epoch=epoch,
+                    operator_pause=True,
+                ) from exc
             if model_retries < _MAX_TRANSIENT_MODEL_RETRIES and _is_transient_model_error(exc):
                 model_retries += 1
                 delay = _transient_model_retry_delay(model_retries)
